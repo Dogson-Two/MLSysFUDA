@@ -27,8 +27,9 @@ VOLUME_MOUNT_PATH = "/data"
 TRACE_SET_PATH = "/data/mlsys26-contest"
 
 image = (
-    modal.Image.debian_slim(python_version="3.12")
+    modal.Image.from_registry("nvidia/cuda:12.8.0-devel-ubuntu24.04", add_python="3.12")
     .pip_install("flashinfer-bench", "torch", "triton", "numpy")
+    .env({"CUDA_HOME": "/usr/local/cuda"})
 )
 
 
@@ -78,7 +79,7 @@ def run_benchmark(solution: Solution, config: BenchmarkConfig = None) -> dict:
                 entry["max_rel_error"] = trace.evaluation.correctness.max_relative_error
             # Include log for debugging errors
             if trace.evaluation.log:
-                entry["log"] = trace.evaluation.log[:1000]  # First 1000 chars
+                entry["log"] = trace.evaluation.log[:5000]  # First 5000 chars
             results[definition.name][trace.workload.uuid] = entry
 
     return results
@@ -107,7 +108,7 @@ def print_results(results: dict):
 
             # Print log for failed workloads
             if status != "PASSED" and result.get("log"):
-                print(f"    Log: {result['log'][:500]}")
+                print(f"    Log: {result['log'][:3000]}")
 
 
 @app.local_entrypoint()

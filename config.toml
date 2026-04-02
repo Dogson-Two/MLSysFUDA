@@ -4,5 +4,6 @@ definition = "dsa_sparse_attention_h16_ckv512_kpe64_topk2048_ps64"  # DSA sparse
 author = "FUDA"              # Team/author name
 
 [build]
-language = "triton"               # triton | cuda
-entry_point = "kernel.py::kernel" # Kernel file::function name
+language = "cuda"                  # triton | cuda
+entry_point = "kernel.cu::kernel"  # C++ file::function name
+binding = "torch"                  # Use torch cpp_extension builder
