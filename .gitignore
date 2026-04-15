@@ -220,3 +220,4 @@ __marimo__/
 tmp/
 kernel_profiler_analysis.py
 solution/triton/backup/
+solution/archive/kernel_original.cu
