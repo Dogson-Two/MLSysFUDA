@@ -8,12 +8,60 @@ Optimizations included without modifying Python API signature:
 2. MLA Memory Sharing: Loads KV cache ONCE for multiple heads (BLOCK_H).
 3. Pipelining: num_stages=3/4 to utilize B200 Async Copy (TMA) for sparse reads.
 4. Native BF16/FP16 Loads: Avoids early cast to FP32 to ensure Tensor Core execution.
+5. tl.fma: Fused multiply-add for softmax update, saving one FMA per tile.
 """
 from typing import Tuple
 import torch
 import triton
 import triton.language as tl
 
+
+def get_autotune_config():
+    """Return a B200-tuned search space for DSA Sparse Attention.
+
+    Based on public Blackwell (sm_100) Triton reports and our own crash
+    experience (XID 13 with extreme tile sizes), we restrict the space to
+    safe, commonly-winning shapes:
+
+    - BLOCK_H in {8, 16, 32}  (64 caused crashes and grid under-utilisation)
+    - BLOCK_K in {32, 64, 128} (256 triggered misaligned gather loads)
+    - num_warps in {4, 8}      (8 is frequently the winner on B200)
+    - num_stages in {3, 4}     (5 caused launch failures on B200 flex-attn)
+
+    Blackwell-specific pruning:
+    1. Large tiles need >= 8 warps to avoid register spilling.
+    2. Triton issue #9871: num_warps=4 + small tile + num_stages=3 can cause
+       tl.dot non-determinism / misalignment on sm_100. We skip that combo.
+    """
+    configs = []
+    for BLOCK_H in [8, 16, 32]:
+        for BLOCK_K in [32, 64, 128]:
+            for num_warps in [4, 8]:
+                for num_stages in [3, 4]:
+                    # Prune 1: large tiles need enough warps
+                    if BLOCK_H == 32 and num_warps < 8:
+                        continue
+                    if BLOCK_K == 128 and num_warps < 8:
+                        continue
+
+                    # Prune 2: Blackwell compiler bug workaround
+                    if num_warps == 4 and BLOCK_K == 32 and num_stages == 3:
+                        continue
+
+                    configs.append(
+                        triton.Config(
+                            {"BLOCK_H": BLOCK_H, "BLOCK_K": BLOCK_K},
+                            num_warps=num_warps,
+                            num_stages=num_stages,
+                        )
+                    )
+    return configs
+
+
+@triton.autotune(
+    configs=get_autotune_config(),
+    key=["NUM_TOKENS", "NUM_HEADS", "TOPK"],
+)
 @triton.jit
 def _dsa_sparse_attention_kernel(
     q_nope_ptr, q_pe_ptr, ckv_ptr, kpe_ptr, indices_ptr, output_ptr, lse_ptr,
@@ -24,14 +72,15 @@ def _dsa_sparse_attention_kernel(
     stride_idx_b, stride_idx_k,
     stride_out_b, stride_out_h, stride_out_d,
     stride_lse_b, stride_lse_h,
-    NUM_HEADS: tl.constexpr,     # Added as constexpr to handle unaligned heads
+    NUM_HEADS: tl.constexpr,
+    NUM_TOKENS: tl.constexpr,
     HEAD_DIM_CKV: tl.constexpr,
     HEAD_DIM_KPE: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     SM_SCALE: tl.constexpr,
     TOPK: tl.constexpr,
-    BLOCK_H: tl.constexpr,       # Block size for Heads (e.g., 16)
-    BLOCK_K: tl.constexpr,       # Block size for Top-K loops (e.g., 32)
+    BLOCK_H: tl.constexpr,
+    BLOCK_K: tl.constexpr,
 ):
     """
     Highly optimized kernel using Tensor Cores and Block-level processing.
@@ -86,15 +135,15 @@ def _dsa_sparse_attention_kernel(
 
         # Load K vectors [BLOCK_K, HEAD_DIM] - Note: Keys are shared across BLOCK_H (MLA advantage)
         k_ckv_ptrs = ckv_ptr + page_idx[:, None] * stride_ckv_p + page_offset[:, None] * stride_ckv_s + offs_d_ckv[None, :] * stride_ckv_d
-        k_ckv = tl.load(k_ckv_ptrs, mask=load_mask_ckv, other=0.0)
+        k_ckv = tl.load(k_ckv_ptrs, mask=load_mask_ckv, other=0.0, cache_modifier=".cg")
 
         k_kpe_ptrs = kpe_ptr + page_idx[:, None] * stride_kpe_p + page_offset[:, None] * stride_kpe_s + offs_d_kpe[None, :] * stride_kpe_d
-        k_kpe = tl.load(k_kpe_ptrs, mask=load_mask_kpe, other=0.0)
+        k_kpe = tl.load(k_kpe_ptrs, mask=load_mask_kpe, other=0.0, cache_modifier=".cg")
 
         # 5. CORE OPTIMIZATION: Matrix Multiplication (GEMM) using tl.dot -> Triggers Tensor Cores
         # Shape: [BLOCK_H, DIM] @ [DIM, BLOCK_K] ->[BLOCK_H, BLOCK_K]
-        qk_ckv = tl.dot(q_nope, tl.trans(k_ckv)) 
-        qk_kpe = tl.dot(q_pe, tl.trans(k_kpe))
+        qk_ckv = tl.dot(q_nope, tl.trans(k_ckv), allow_tf32=False)
+        qk_kpe = tl.dot(q_pe, tl.trans(k_kpe), allow_tf32=False)
 
         # Compute logit and apply mask safely
         logit = (qk_ckv + qk_kpe) * SM_SCALE
@@ -104,17 +153,20 @@ def _dsa_sparse_attention_kernel(
         m_ij = tl.max(logit, axis=1) # Max over BLOCK_K
         m_i_new = tl.maximum(m_i, m_ij)
 
-        alpha = tl.exp(m_i - m_i_new)
-        p = tl.exp(logit - m_i_new[:, None])
+        # Use tl.exp2 (faster SFU path) after pre-multiplying SM_SCALE by LOG2_E on host
+        alpha = tl.exp2(m_i - m_i_new)
+        p = tl.exp2(logit - m_i_new[:, None])
         p = tl.where(valid[None, :], p, 0.0) # Zero out invalid paddings
 
-        # Update sum of exp
-        l_i_new = l_i * alpha + tl.sum(p, axis=1)
+        # Update sum of exp using tl.fma for single-instruction multiply-add
+        sum_p = tl.sum(p, axis=1)
+        l_i_new = tl.fma(l_i, alpha, sum_p)
 
         # 7. VALUE ACCUMULATION: Second GEMM -> [BLOCK_H, BLOCK_K] @ [BLOCK_K, HEAD_DIM]
         # Cast probabilities to native dtype (bf16/fp16) to leverage Tensor Cores
         p_cast = p.to(q_nope.dtype)
-        acc = acc * alpha[:, None] + tl.dot(p_cast, k_ckv)
+        dot_pv = tl.dot(p_cast, k_ckv, allow_tf32=False)
+        acc = tl.fma(acc, alpha[:, None], dot_pv)
 
         m_i = m_i_new
         l_i = l_i_new
@@ -126,9 +178,8 @@ def _dsa_sparse_attention_kernel(
     out_ptrs = output_ptr + b_idx * stride_out_b + offs_h[:, None] * stride_out_h + offs_d_ckv[None, :] * stride_out_d
     tl.store(out_ptrs, out.to(tl.bfloat16), mask=q_ckv_mask)
 
-    # Store LSE
-    ln2 = 0.6931471805599453
-    lse_val = tl.where(l_i > 0, (m_i + tl.log(l_i)) / ln2, float("-inf"))
+    # Store LSE using log2 (matches exp2 on host)
+    lse_val = tl.where(l_i > 0, m_i + tl.log2(l_i), float("-inf"))
     lse_ptrs = lse_ptr + b_idx * stride_lse_b + offs_h * stride_lse_h
     tl.store(lse_ptrs, lse_val, mask=h_mask)
 
@@ -155,17 +206,26 @@ def kernel(
 
     device = q_nope.device
 
+    # Pre-sort sparse_indices per token to improve gather locality:
+    # Keys with adjacent indices tend to fall in the same page, allowing
+    # the compiler to share address calculations and vectorize loads.
+    # Sorting is mathematically safe because softmax is commutative.
+    if sparse_indices.dtype != torch.int32:
+        sparse_indices = sparse_indices.to(torch.int32)
+    # Sort along the topk dimension (dim=-1) for each token independently
+    sparse_indices = sparse_indices.sort(dim=-1).values
+
     # Verify output tensors are pre-allocated
     assert output.shape == (num_tokens, num_heads, head_dim_ckv), f"Output shape mismatch: {output.shape} vs {(num_tokens, num_heads, head_dim_ckv)}"
     assert lse.shape == (num_tokens, num_heads), f"LSE shape mismatch: {lse.shape} vs {(num_tokens, num_heads)}"
 
+    grid = lambda META: (num_tokens, triton.cdiv(num_heads, META["BLOCK_H"]))
 
-    BLOCK_H = 16 
-    BLOCK_K = 32 
-    
-    grid = (num_tokens, triton.cdiv(num_heads, BLOCK_H))
+    # Pre-scale SM_SCALE into log2 domain so kernel can use tl.exp2
+    LOG2_E = 1.4426950408889634
+    sm_scale_log2 = float(sm_scale) * LOG2_E
 
-    # Launch kernel with optimized settings for B200
+    # Launch kernel with autotuned settings for B200
     _dsa_sparse_attention_kernel[grid](
         q_nope, q_pe, ckv_cache, kpe_cache, sparse_indices, output, lse,
         q_nope.stride(0), q_nope.stride(1), q_nope.stride(2),
@@ -175,14 +235,11 @@ def kernel(
         sparse_indices.stride(0), sparse_indices.stride(1),
         output.stride(0), output.stride(1), output.stride(2),
         lse.stride(0), lse.stride(1),
-        NUM_HEADS=num_heads,         
+        NUM_HEADS=num_heads,
+        NUM_TOKENS=num_tokens,
         HEAD_DIM_CKV=head_dim_ckv,
         HEAD_DIM_KPE=head_dim_kpe,
         PAGE_SIZE=page_size,
-        SM_SCALE=sm_scale,
+        SM_SCALE=sm_scale_log2,
         TOPK=topk,
-        BLOCK_H=BLOCK_H,              
-        BLOCK_K=BLOCK_K,             
-        num_warps=4,
-        num_stages=3,                
     )

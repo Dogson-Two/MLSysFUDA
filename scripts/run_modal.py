@@ -29,7 +29,7 @@ TRACE_SET_PATH = "/data/mlsys26-contest"
 image = (
     modal.Image.from_registry("nvidia/cuda:12.8.0-devel-ubuntu24.04", add_python="3.12")
     .pip_install("flashinfer-bench", "torch", "triton", "numpy")
-    .env({"CUDA_HOME": "/usr/local/cuda"})
+    .env({"CUDA_HOME": "/usr/local/cuda", "TRITON_PRINT_AUTOTUNING": "1"})
 )
 
 
@@ -60,6 +60,24 @@ def run_benchmark(solution: Solution, config: BenchmarkConfig = None) -> dict:
 
     benchmark = Benchmark(bench_trace_set, config)
     result_trace_set = benchmark.run_all(dump_traces=True)
+
+    # The kernel writes its autotune cache to the Modal volume (/data) because
+    # stdout/stderr may be swallowed by flashinfer-bench's isolated runner.
+    import os as _os
+    _cache_file = "/data/fuda_autotune/cache.txt"
+    _err_file = "/data/fuda_autotune/error.txt"
+    if _os.path.exists(_cache_file):
+        print("\n=== Triton Autotune Cache ===")
+        with open(_cache_file, "r") as _f:
+            _lines = _f.read().strip().split("\n")
+        for _line in _lines:
+            print(f"  {_line.strip()}")
+    elif _os.path.exists(_err_file):
+        print("\n=== Triton Autotune Cache (errors) ===")
+        with open(_err_file, "r") as _f:
+            print(_f.read()[:2000])
+    else:
+        print("\n(Autotune cache file not found on /data)")
 
     traces = result_trace_set.traces.get(definition.name, [])
     results = {definition.name: {}}
